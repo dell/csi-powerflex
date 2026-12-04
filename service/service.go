@@ -38,6 +38,7 @@ import (
 	"github.com/dell/csi-metadata-retriever/retriever"
 	"github.com/dell/csi-powerflex/v2/core"
 	"github.com/dell/csi-powerflex/v2/k8sutils"
+	preflightPkg "github.com/dell/csi-powerflex/v2/preflight"
 	"github.com/dell/csi-powerflex/v2/service/collectors"
 	svcmetrics "github.com/dell/csi-powerflex/v2/service/metrics"
 	"github.com/dell/csmlog"
@@ -57,6 +58,7 @@ import (
 	"github.com/spf13/viper"
 	"google.golang.org/protobuf/types/known/timestamppb"
 	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/tools/record"
 	"sigs.k8s.io/yaml"
 
 	"google.golang.org/grpc"
@@ -66,6 +68,8 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	v1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/kubernetes/scheme"
+	typedcorev1 "k8s.io/client-go/kubernetes/typed/core/v1"
 )
 
 const (
@@ -253,6 +257,7 @@ type Opts struct {
 	zoneLabelKey                           string
 	probeTimeout                           time.Duration
 	NodeChrootPath                         string
+	NVMeCLIPath                            string // optional nvme-cli binary path, see EnvNVMeCLIPath
 	IsPodmonEnabled                        bool   // used to indicate that podmon is enabled
 	PodmonPort                             string // to indicates the port to be used for exposing podmon API health
 	PodmonPollingFreq                      string // indicates the polling frequency to check array connectivity
@@ -317,6 +322,22 @@ type service struct {
 	collectorManager        *collectors.CollectorManager
 	metricsStale            *prometheus.GaugeVec
 	operationInterceptor    grpc.UnaryServerInterceptor
+	// nvmeCLIEventMu protects the NVMeCLIBinaryNotFound recorder and emitted state.
+	nvmeCLIEventMu       sync.Mutex
+	nvmeCLIEventEmitted  bool
+	nvmeCLIEventRecorder record.EventRecorder
+	// migrationHook detects SDC-to-NVMe/TCP migration volumes during NodePublish
+	// and emits cutover events + records switchover duration metrics (FR-6.1, FR-6.2).
+	migrationHook *preflightPkg.MigrationHook
+	// migrationReadinessLastResult tracks the last result written to the migration
+	// readiness annotation so NodeGetInfo only patches the Node when it changes.
+	// "" means nothing written yet.
+	migrationReadinessLastResult string
+	// migrationReadinessLastLabeled tracks whether the migration-preflight label
+	// was present on the last SUCCESSFUL write. When false (or unknown), the
+	// idempotency check is skipped so a label added after startup is picked up
+	// on the next NodeGetInfo without requiring a driver restart.
+	migrationReadinessLastLabeled bool
 }
 
 // Config contains driver configuration parameters.
@@ -624,6 +645,7 @@ func (s *service) BeforeServe(
 	if opts.NodeChrootPath == "" {
 		opts.NodeChrootPath = defaultNodeChrootPath
 	}
+	opts.NVMeCLIPath = getNVMeCLIPath(ctx)
 
 	if quotaEnabled, ok := csictx.LookupEnv(ctx, EnvQuotaEnabled); ok {
 		if quotaEnabled == "true" {
@@ -723,7 +745,7 @@ func (s *service) BeforeServe(
 	mountFsCheckMode = opts.FsCheckMode
 
 	// Initializing the MetadataRetriever Client
-	if s.mode == "node" {
+	if s.isNodeMode() {
 		// Ensure k8s client is initialized for FS check event recording
 		if k8sutils.Clientset == nil {
 			csmlog.Infof("Initializing k8s client for FS check events...")
@@ -807,52 +829,61 @@ func (s *service) BeforeServe(
 	s.platformInfos = make(map[string]*PlatformInfo)
 	s.nvmeTargetNqn = make(map[string]string)
 
-	// Initialize NVMe connectors
-	s.initConnectors()
+	// NVMe connector initialization, host detection, and transport protocol
+	// selection are node-specific operations. The controller pod has no host
+	// NVMe mounts (/noderoot, /dev/scini, /etc/nvme) and must not attempt
+	// local device probing.
+	if s.isNodeMode() {
+		// Initialize NVMe connectors
+		s.initConnectors()
+		s.reportNVMeCLIResolution(ctx)
 
-	// Setup NVMe host for array version >= 4.0
-	nvmeInitiators, err := s.getInitiators()
-	csmlog.Infof("nvmeInitiators: %s", nvmeInitiators)
-	if err != nil {
-		csmlog.Errorf("can not get initiators of the node: %s", err.Error())
-	}
-
-	for _, arr := range s.opts.arrays {
-		csmlog.Infof("checking array version for array: %s", arr.SystemID)
-		version, err := s.getArrayVersion(ctx, arr.SystemID)
+		// Setup NVMe host for array version >= 4.0
+		nvmeInitiators, err := s.getInitiators()
+		csmlog.Infof("nvmeInitiators: %s", nvmeInitiators)
 		if err != nil {
-			csmlog.Errorf("can not get version of the array: %s", err.Error())
-		} else {
-			csmlog.Infof("array version: %f", version)
+			csmlog.Errorf("can not get initiators of the node: %s", err.Error())
 		}
 
-		switch arr.BlockProtocol {
-		case NVMeTCP:
-			csmlog.Infof("block protocol is set to NVMeTCP")
-			if version < 4.0 {
-				csmlog.Warnf("NVMeTCP transport is not supported for array version %f", version)
+		for _, arr := range s.opts.arrays {
+			csmlog.Infof("checking array version for array: %s", arr.SystemID)
+			version, err := s.getArrayVersion(ctx, arr.SystemID)
+			if err != nil {
+				csmlog.Errorf("can not get version of the array: %s", err.Error())
+			} else {
+				csmlog.Infof("array version: %f", version)
 			}
-			if len(nvmeInitiators) == 0 {
-				csmlog.Errorf("NVMeTCP transport was requested but NVMe initiator is not available")
-			}
-			s.useNVME = true
-		case SDC:
-			csmlog.Infof("block protocol is set to SDC")
-			s.useSDC = true
-		case "auto":
-			csmlog.Infof("block protocol is set to auto — node will be either SDC or NVMe, or SDC by default")
-			s.configureAutoBlockProtocol(ctx, version, len(nvmeInitiators))
-		default:
-			csmlog.Infof("block protocol is not set, defaulting to NFS")
-		}
 
-		if s.useNVME {
-			if s.adminClients[arr.SystemID] == nil {
-				csmlog.Infof("skipping NVMe host setup for array %s: not probed (may be in a different zone)", arr.SystemID)
-				continue
+			switch arr.BlockProtocol {
+			case NVMeTCP:
+				csmlog.Infof("block protocol is set to NVMeTCP")
+				if version < 4.0 {
+					csmlog.Warnf("NVMeTCP transport is not supported for array version %f", version)
+				}
+				if len(nvmeInitiators) == 0 {
+					csmlog.Errorf("NVMeTCP transport was requested but NVMe initiator is not available")
+				}
+				s.useNVME = true
+			case SDC:
+				csmlog.Infof("block protocol is set to SDC")
+				s.useSDC = true
+			case "auto":
+				csmlog.Infof("block protocol is set to auto — node will be either SDC or NVMe, or SDC by default")
+				if err := s.configureAutoBlockProtocol(ctx, version, len(nvmeInitiators)); err != nil {
+					return err
+				}
+			default:
+				csmlog.Infof("block protocol is not set, defaulting to NFS")
 			}
-			if err := s.setupNVMeHost(nvmeInitiators, arr.SystemID); err != nil {
-				csmlog.Errorf("can not setup NVMe host for array: %s", err.Error())
+
+			if s.useNVME {
+				if s.adminClients[arr.SystemID] == nil {
+					csmlog.Infof("skipping NVMe host setup for array %s: not probed (may be in a different zone)", arr.SystemID)
+					continue
+				}
+				if err := s.setupNVMeHost(nvmeInitiators, arr.SystemID); err != nil {
+					csmlog.Errorf("can not setup NVMe host for array: %s", err.Error())
+				}
 			}
 		}
 	}
@@ -867,7 +898,15 @@ func (s *service) BeforeServe(
 		s.roundingEmitter = NewRoundingEventEmitter(cs, Name)
 	}
 
-	if s.mode == "node" {
+	if s.isNodeMode() {
+		// Initialize MigrationHook unconditionally so that cutover Kubernetes Events,
+		// PV annotations, and structured migration logs function in all deployments,
+		// regardless of whether the shared Prometheus metrics server is enabled.
+		// When metrics are subsequently enabled, startCollectors re-registers the
+		// hook's downtime metric with the shared Prometheus registry so it appears
+		// on the /metrics endpoint. The hook is not re-created in that case.
+		s.initMigrationHook(ctx)
+
 		// Initialize space reclamation manager after useNVME is set
 		initSpaceReclamation(ctx, s, k8sutils.Clientset)
 
@@ -933,6 +972,26 @@ func (s *service) BeforeServe(
 					}
 				}
 			}
+
+			// Early version gate: if any reachable array is below 4.0 we know
+			// NVMe/TCP will never work. Write fail now so the preflight Job does not
+			// wait for the first kubelet NodeGetInfo call.  On success we do NOT
+			// write pass yet — the definitive annotation is written inside
+			// NodeGetInfo AFTER populateNodeTopology has actually inserted the
+			// -nvmetcp topology key into the response.  That is the only place
+			// where we can be certain discovery succeeded AND the K8s topology
+			// layer reflects it.
+			if s.isNodeMode() {
+				if earlyFail, reason := s.checkNVMeVersionGate(ctx); earlyFail {
+					s.writeMigrationReadinessAnnotation(ctx, false, reason)
+				}
+			}
+		} else if s.isNodeMode() {
+			// Probe failed — write not-ready annotation so the preflight Job does
+			// not remain stuck in driver-pending if this node is labeled.
+			// M1 fix: sanitize the error string before writing to a Node annotation
+			// (readable by anyone with node read access) to avoid leaking array IPs.
+			s.writeMigrationReadinessAnnotation(ctx, false, preflightPkg.SanitizeLogMessage(err.Error()))
 		}
 
 		return err
@@ -941,7 +1000,314 @@ func (s *service) BeforeServe(
 	return nil
 }
 
-func (s *service) configureAutoBlockProtocol(ctx context.Context, version float64, nvmeInitiators int) {
+// writeMigrationReadinessAnnotation writes driver-owned migration readiness
+// annotations when the node carries the migration-preflight=true label.
+// If the label is absent the call is a no-op.  If the label was removed after
+// a previous run, ClearStaleAnnotations removes the stale driver result so an
+// old "ready" verdict does not silently appear current.
+//
+// pass indicates whether the driver's startup checks (array version, NVMe/TCP
+// discovery, host registration) all succeeded.  reason is the human-readable
+// failure explanation written to AnnotationDriverReason when pass is false.
+// writeMigrationReadinessAnnotation returns (success bool, labeled bool).
+// labeled reports whether the migration-preflight label was present on this call;
+// the caller uses it to build a composite cache key so that labelling the node
+// AFTER driver startup triggers a fresh annotation write even when the driver
+// result itself did not change.
+func (s *service) writeMigrationReadinessAnnotation(ctx context.Context, pass bool, reason string) (bool, bool) {
+	nodeName := s.opts.KubeNodeName
+	if nodeName == "" {
+		nodeName = os.Getenv(EnvKubeNodeName)
+	}
+	if nodeName == "" {
+		return false, false
+	}
+
+	cs := K8sClientset
+	if cs == nil {
+		cs = k8sutils.Clientset
+	}
+	if cs == nil {
+		csmlog.WithContext(ctx).Warn("writeMigrationReadinessAnnotation: no Kubernetes client available; skipping migration annotation")
+		return false, false
+	}
+
+	annotator := preflightPkg.NewDriverStartupAnnotator(cs, nodeName)
+	labeled, err := annotator.HasMigrationLabel(ctx)
+	if err != nil {
+		csmlog.WithContext(ctx).Warnf("writeMigrationReadinessAnnotation: could not read node labels: %v", err)
+		return false, false
+	}
+
+	if labeled {
+		csmlog.WithContext(ctx).Infof("writeMigrationReadinessAnnotation: migration-preflight label found on node %s — writing driver-startup annotation (pass=%v)", nodeName, pass)
+		if err := annotator.WriteDriverAnnotations(ctx, pass, reason); err != nil {
+			csmlog.WithContext(ctx).Warnf("writeMigrationReadinessAnnotation: failed to write driver annotations: %v", err)
+			return false, true
+		}
+		csmlog.WithContext(ctx).Infof("writeMigrationReadinessAnnotation: wrote driver-startup annotations (pass=%v) for node %s", pass, nodeName)
+	} else {
+		csmlog.WithContext(ctx).Infof("writeMigrationReadinessAnnotation: migration-preflight label not present on node %s — skipping annotation write; clearing any stale result", nodeName)
+		// Label is absent — clear any stale driver annotation so a previous
+		// "ready" result is not silently current after the label is removed.
+		if err := annotator.ClearStaleAnnotations(ctx); err != nil {
+			csmlog.WithContext(ctx).Warnf("writeMigrationReadinessAnnotation: failed to clear stale annotations: %v", err)
+			return false, false
+		}
+	}
+	return true, labeled
+}
+
+// checkNVMeVersionGate is an early-exit check called from BeforeServe.
+// It verifies array version >= 4.0 for every reachable array from the
+// already-populated platformInfos cache.
+//
+// Unlike fail-fast checks, this collects failures across ALL arrays and
+// returns a combined reason so every blocking issue is surfaced in a single
+// annotation — satisfying FR-3.2 (multi-failure prioritized reporting) and
+// BR Req 5 (no failures omitted).
+//
+// It does NOT check NVMe target discovery or the -nvmetcp topology key:
+// those checks happen inside NodeGetInfo after populateNodeTopology actually
+// runs and writes the key into the topology map.
+func (s *service) checkNVMeVersionGate(ctx context.Context) (failed bool, reason string) {
+	if !s.useNVME {
+		return false, ""
+	}
+	var failures []string
+	for _, arr := range s.opts.arrays {
+		// Only arrays with BlockProtocol=auto participate in migration readiness.
+		//
+		// Migration is the SDC→NVMe/TCP transition.  The transport label
+		// "csi-vxflexos.dellemc.com/transport=nvmetcp" is the per-node signal
+		// that makes NVMe win over SDC in auto mode (ER FR-1.1).  It has no
+		// meaning for any other BlockProtocol value:
+		//   - BlockProtocol=auto    → migration array; check this array.
+		//   - BlockProtocol=NVMeTCP → node was always NVMe; never an SDC→NVMe
+		//                             migration; label not involved; skip.
+		//   - BlockProtocol=SDC     → SDC-only array; not a migration array; skip.
+		//   - BlockProtocol=""(NFS) → NFS-only array; not a migration array; skip.
+		if arr.BlockProtocol != "auto" {
+			csmlog.WithContext(ctx).Infof("checkNVMeVersionGate: skipping array %s (BlockProtocol=%q — only auto arrays participate in migration)", arr.SystemID, arr.BlockProtocol)
+			continue
+		}
+		if s.adminClients[arr.SystemID] == nil {
+			// Admin client absent — array in a different zone, not probed.
+			csmlog.WithContext(ctx).Infof("checkNVMeVersionGate: skipping array %s (no admin client — zone mismatch or not probed)", arr.SystemID)
+			continue
+		}
+		pInfo := s.platformInfos[arr.SystemID]
+		if pInfo == nil {
+			msg := fmt.Sprintf("[array %s] platform info not in cache (probe may not have completed) — "+
+				"ensure the array is reachable and credentials are correct", arr.SystemID)
+			csmlog.WithContext(ctx).Errorf("checkNVMeVersionGate: %s", msg)
+			failures = append(failures, msg)
+			continue
+		}
+		if pInfo.ArrayVersion < 4.0 {
+			msg := fmt.Sprintf("[array %s] version %.1f is below the 4.0 minimum required for NVMe/TCP — "+
+				"upgrade the array to PowerFlex >= 4.0 or switch this node to SDC transport", arr.SystemID, pInfo.ArrayVersion)
+			csmlog.WithContext(ctx).Errorf("checkNVMeVersionGate: %s", msg)
+			failures = append(failures, msg)
+			continue
+		}
+		csmlog.WithContext(ctx).Infof("checkNVMeVersionGate: array %s version %.1f OK (>= 4.0)", arr.SystemID, pInfo.ArrayVersion)
+	}
+	if len(failures) == 0 {
+		return false, ""
+	}
+	combined := fmt.Sprintf("NVMe/TCP migration preflight failed — %d array version check(s) did not pass:\n%s",
+		len(failures), strings.Join(failures, "\n"))
+	return true, combined
+}
+
+// checkNVMeTopologyReadiness is called from NodeGetInfo after populateNodeTopology
+// has run for all matched arrays.  It applies a dual-gate check before writing
+// the migration readiness annotation:
+//
+//  1. Topology gate — the "<driverName>/<systemID>-nvmetcp" key must be present in
+//     the topology map returned to kubelet (set only when discoverNVMeTargets
+//     succeeded inside populateNodeTopology for that array).
+//  2. Preflight discovery gate — when the migration-preflight label is present on
+//     the node, an independent discoverNVMeTargets call is performed per array.
+//     This catches transient startup-ordering issues where the topology key was
+//     set by a previous successful NodeGetInfo but the current boot discovery
+//     is not yet stable.
+//
+// Both gates must pass for a "pass" result.  If either fails the annotation is
+// written as "fail" with sanitized remediation guidance (no IPs, NQNs, or
+// credentials are written to the annotation — only operator-safe instructions).
+//
+// Design (FR-3.1, FR-3.2, BR Req 5 — no failures omitted):
+//   - All arrays are checked even after the first failure; every missing key
+//     produces a distinct per-array failure entry.
+//
+// Idempotency: the annotation is only patched when the result changes so that
+// repeated kubelet calls do not continuously write to the Node API.
+func (s *service) checkNVMeTopologyReadiness(ctx context.Context, topology map[string]string, matchedSystems []string) {
+	if !s.useNVME {
+		// Non-NVMe nodes never need a migration readiness annotation.
+		return
+	}
+
+	// Build a fast systemID → BlockProtocol lookup so we can skip SDC/NFS arrays.
+	// The transport label concept (ER FR-1.1) only applies when BlockProtocol=auto;
+	// explicit SDC arrays must never be NVMe-checked even when useNVME=true (which
+	// was set by a different NVMeTCP/auto array in the same secret).
+	proto := make(map[string]string, len(s.opts.arrays))
+	for _, arr := range s.opts.arrays {
+		proto[arr.SystemID] = arr.BlockProtocol
+	}
+
+	// Check whether the migration-preflight label is on this node.
+	// This is used to gate the independent preflight discovery below.
+	nodeLabeled := s.isMigrationPreflightLabeled(ctx)
+
+	nvmeArrayCount := 0 // matched systems that are actually NVMe-protocol
+	var failures []string
+	for _, sysID := range matchedSystems {
+		bp := proto[sysID]
+		if bp != "auto" {
+			// Only auto arrays participate in migration readiness.
+			// NVMeTCP (explicit), SDC, and NFS arrays are not migration arrays —
+			// the transport label concept does not apply to them.
+			csmlog.WithContext(ctx).Infof("checkNVMeTopologyReadiness: skipping array %s (BlockProtocol=%q — only auto arrays participate in migration)", sysID, bp)
+			continue
+		}
+		nvmeArrayCount++
+
+		// Gate 1: topology key set by populateNodeTopology.
+		expectedKey := Name + "/" + sysID + "-nvmetcp"
+		topoOK := topology[expectedKey] == "true"
+		if !topoOK {
+			// Build a per-array failure entry with concrete remediation steps.
+			// All NVMe arrays are checked — do NOT break here (FR-3.2).
+			msg := fmt.Sprintf("[array %s] topology key %q absent after NodeGetInfo — "+
+				"NVMe/TCP target discovery failed inside populateNodeTopology.\n"+
+				"  Remediation steps:\n"+
+				"  1. Verify SDT endpoints are reachable from this node on port 4420:\n"+
+				"     kubectl exec -n <driver-ns> <node-pod> -- nvme discover -t tcp -a <sdt-ip> -s 4420\n"+
+				"  2. Confirm nvme-cli is installed and callable (exit status 127 = binary not found):\n"+
+				"     set X_CSI_NVME_CLI_PATH or ensure /sbin/nvme exists in the node chroot (%s)\n"+
+				"  3. Verify BlockProtocol is 'NVMeTCP' or 'auto' in the array secret for array %s\n"+
+				"  4. If the node was just labeled, delete and restart the CSI node pod so\n"+
+				"     NodeGetInfo re-runs with a fresh discovery attempt\n"+
+				"  5. Check driver logs for 'Failed to connect to NVMe targets' around NodeGetInfo",
+				sysID, expectedKey, s.opts.NodeChrootPath, sysID)
+			csmlog.WithContext(ctx).Errorf("checkNVMeTopologyReadiness: %s", msg)
+			failures = append(failures, msg)
+			continue
+		}
+		csmlog.WithContext(ctx).Infof("checkNVMeTopologyReadiness: -nvmetcp topology key confirmed for array %s", sysID)
+
+		// Gate 2: independent preflight discovery (only when node is labeled).
+		// Skipped for unlabeled nodes: discovery cost is non-trivial and the
+		// annotation is only meaningful when the preflight workflow is active.
+		if !nodeLabeled {
+			continue
+		}
+		system := s.systems[sysID]
+		if system == nil {
+			csmlog.WithContext(ctx).Warnf("checkNVMeTopologyReadiness: system %s not in cache; skipping preflight discovery gate", sysID)
+			continue
+		}
+		preflightTargets, discErr := s.discoverNVMeTargets(system)
+		if discErr != nil || len(preflightTargets) == 0 {
+			// Log details to driver logs; the annotation uses a sanitized version
+			// (no IPs, NQNs, or credentials — only operator-safe guidance).
+			sanitizedErr := ""
+			if discErr != nil {
+				sanitizedErr = preflightPkg.SanitizeLogMessage(discErr.Error())
+			}
+			csmlog.WithContext(ctx).Errorf("checkNVMeTopologyReadiness: [array %s] preflight independent discovery failed (targets=%d, err=%q)", sysID, len(preflightTargets), sanitizedErr)
+			msg := fmt.Sprintf("[array %s] preflight NVMe/TCP discovery returned no targets.\n"+
+				"  Remediation steps:\n"+
+				"  1. Verify the NVMe/TCP host has a stable connection to the PowerFlex SDT\n"+
+				"  2. Check driver logs for portal-level errors (details are in driver logs, not here)\n"+
+				"  3. If transient, delete and restart the CSI node pod to retry discovery",
+				sysID)
+			failures = append(failures, msg)
+		} else {
+			csmlog.WithContext(ctx).Infof("checkNVMeTopologyReadiness: [array %s] preflight independent discovery confirmed (%d target(s))", sysID, len(preflightTargets))
+		}
+	}
+
+	pass := len(failures) == 0
+	reason := ""
+	if !pass {
+		reason = fmt.Sprintf("NVMe/TCP migration preflight failed — %d of %d NVMe-configured array(s) did not set the -nvmetcp topology key:\n%s",
+			len(failures), nvmeArrayCount, strings.Join(failures, "\n"))
+	}
+
+	// Idempotency: skip if the result is unchanged AND the last write succeeded
+	// with the migration label present. When the label was absent (or was never
+	// written successfully), we always try again so a label added after driver
+	// startup is picked up on the next NodeGetInfo — without a driver restart.
+	newResult := "pass"
+	if !pass {
+		newResult = "fail:" + reason
+	}
+	if s.migrationReadinessLastResult == newResult && s.migrationReadinessLastLabeled {
+		return
+	}
+
+	success, labeled := s.writeMigrationReadinessAnnotation(ctx, pass, reason)
+	// Cache rules:
+	//   success=true,  labeled=true  → write succeeded; cache for idempotency.
+	//   success=false, labeled=true  → write failed on labeled node; invalidate so
+	//                                   the next NodeGetInfo retries.
+	//   success=false, labeled=false → write not attempted (node unlabeled or no
+	//                                   K8s client); cache the computed result for
+	//                                   observability. lastLabeled=false keeps the
+	//                                   idempotency guard inactive so the write path
+	//                                   is re-evaluated when the label is added.
+	if success {
+		s.migrationReadinessLastResult = newResult
+		s.migrationReadinessLastLabeled = labeled
+	} else if labeled {
+		// Write was attempted but failed on a labeled node — invalidate so retry.
+		s.migrationReadinessLastResult = ""
+		s.migrationReadinessLastLabeled = false
+	} else {
+		// Write skipped (unlabeled or no client); store for observability only.
+		// Guard stays inactive (lastLabeled=false) so label additions are noticed.
+		s.migrationReadinessLastResult = newResult
+	}
+}
+
+// isMigrationPreflightLabeled checks whether the migration-preflight=true label
+// is present on this node. Returns false and logs a warning on any error so the
+// caller degrades gracefully (skips preflight gate rather than hard-failing).
+func (s *service) isMigrationPreflightLabeled(ctx context.Context) bool {
+	nodeName := s.opts.KubeNodeName
+	if nodeName == "" {
+		nodeName = os.Getenv(EnvKubeNodeName)
+	}
+	if nodeName == "" {
+		return false
+	}
+	cs := K8sClientset
+	if cs == nil {
+		cs = k8sutils.Clientset
+	}
+	if cs == nil {
+		return false
+	}
+	annotator := preflightPkg.NewDriverStartupAnnotator(cs, nodeName)
+	labeled, err := annotator.HasMigrationLabel(ctx)
+	if err != nil {
+		csmlog.WithContext(ctx).Warnf("isMigrationPreflightLabeled: could not read node labels for %s: %v", nodeName, err)
+		return false
+	}
+	if labeled {
+		csmlog.WithContext(ctx).Infof("isMigrationPreflightLabeled: migration-preflight label found on node %s — preflight discovery gate active", nodeName)
+	} else {
+		csmlog.WithContext(ctx).Infof("isMigrationPreflightLabeled: migration-preflight label not present on node %s — preflight discovery gate skipped", nodeName)
+	}
+	return labeled
+}
+
+func (s *service) configureAutoBlockProtocol(ctx context.Context, version float64, nvmeInitiators int) error {
 	// do nodeProbe to detect SDC
 	if err := s.nodeProbe(ctx); err != nil {
 		csmlog.WithContext(ctx).Infof("nodeProbe failed: %s", err.Error())
@@ -950,6 +1316,75 @@ func (s *service) configureAutoBlockProtocol(ctx context.Context, version float6
 	isSDC := s.opts.SdcGUID != ""
 	isNVMe := nvmeInitiators != 0 && version >= 4.0
 
+	// FR-1.1: Check per-node transport label before applying SDC-first default.
+	// When label "csi-vxflexos.dellemc.com/transport=nvmetcp" is set, the driver
+	// selects NVMe/TCP regardless of SDC presence — provided prerequisites are met.
+	// If the label is set but prerequisites fail, the driver returns an error
+	// (no silent fallback to SDC). This enables targeted migration per-node.
+	//
+	// This check only applies in node mode. The controller pod does not have
+	// host-level NVMe mounts and cannot evaluate node-local prerequisites.
+	//
+	// A Nodes().Get error is fatal rather than being treated as "label absent":
+	// falling back to SDC when the node explicitly requests NVMe/TCP would violate
+	// the migration contract. The pod retries after the Kubernetes API is available.
+	//
+	// OPERATIONAL NOTE — the transport label is a migration signal, not a runtime switch.
+	// Transport selection is evaluated once at driver startup (BeforeServe). Applying or
+	// removing the label on a live node has no effect until the driver pod restarts.
+	// Apply the label only after NVMe/TCP readiness checks pass and as part of the
+	// planned workload migration/restart sequence. Existing SDC volumes must be drained
+	// or remounted through the NVMe/TCP path; applying the label alone does not migrate
+	// them. All arrays managed by this driver instance must use the same blockProtocol
+	// value — mixing explicit SDC and NVMeTCP arrays on the same node is unsupported.
+	nodeName := os.Getenv(EnvKubeNodeName)
+	if nodeName != "" && s.isNodeMode() {
+		cs := K8sClientset
+		if cs == nil {
+			cs = k8sutils.Clientset
+		}
+		if cs != nil {
+			ts := preflightPkg.NewTransportSelector(cs)
+			transport, err := ts.SelectTransportEx(ctx, nodeName, "auto", isSDC, isNVMe)
+			if err != nil {
+				// FailedPrecondition — label says nvmetcp but prerequisites not met.
+				// Return the error so BeforeServe propagates it; do NOT fall back
+				// silently to SDC while an explicit transport label is set.
+				csmlog.WithContext(ctx).Errorf(
+					"STARTUP FAILURE: Transport label check failed for node %s: %v. "+
+						"The node label explicitly requests a transport that is not available. "+
+						"Either fix the prerequisites or remove the transport label.", nodeName, err)
+				return fmt.Errorf("transport label check failed for node %s: %w", nodeName, err)
+			}
+			switch transport {
+			case preflightPkg.TransportNVMeTCP:
+				csmlog.WithContext(ctx).Info("Transport label override: using NVMe/TCP protocol")
+				s.useNVME = true
+				return nil
+			case preflightPkg.TransportSDC:
+				// FR-1.1: If both SDC and NVMe/TCP prerequisites are met but no transport
+				// label is set, SDC wins by default. Warn the operator so they know how
+				// to steer this node to NVMe/TCP during migration.
+				if isNVMe {
+					csmlog.WithContext(ctx).Warnf(
+						"Node %s has both SDC and NVMe/TCP available; auto mode selects SDC. "+
+							"To migrate this node to NVMe/TCP, set the transport label: "+
+							"kubectl label node %s %s=%s",
+						nodeName, nodeName, preflightPkg.TransportLabel, preflightPkg.TransportNVMeTCP)
+				} else {
+					csmlog.WithContext(ctx).Info("SDC is available; using SDC protocol")
+				}
+				s.useSDC = true
+				return nil
+			default:
+				// Empty transport returned — neither SDC nor NVMe/TCP is available.
+				// Fall through to the existing switch below which handles this case.
+				csmlog.WithContext(ctx).Info("Neither SDC nor NVMe/TCP transport available via label selector; falling through to default logic")
+			}
+		}
+	}
+
+	// Fallback: no transport label, no K8s client — use existing SDC-first logic
 	switch {
 	case isSDC:
 		csmlog.WithContext(ctx).Info("SDC is available; using SDC protocol")
@@ -960,6 +1395,7 @@ func (s *service) configureAutoBlockProtocol(ctx context.Context, version float6
 	default:
 		csmlog.WithContext(ctx).Info("Neither SDC nor NVMe/TCP was detected; using NFS protocol")
 	}
+	return nil
 }
 
 func (s *service) setupNVMeHost(nvmeInitiators []string, systemID string) error {
@@ -1128,7 +1564,7 @@ func (s *service) updateConfigMap(getIPAddressByInterfacefunc GetIPAddressByInte
 	}
 
 	// Update the vxflexos-config-params ConfigMap
-	_, err = K8sClientset.CoreV1().ConfigMaps("vxflexos").Update(context.TODO(), cm, metav1.UpdateOptions{})
+	_, err = K8sClientset.CoreV1().ConfigMaps(DriverNamespace).Update(context.TODO(), cm, metav1.UpdateOptions{})
 	if err != nil {
 		csmlog.Errorf("Failed to update ConfigMap: %v", err)
 		return
@@ -2820,7 +3256,8 @@ func (array *ArrayConnectionData) isInZone(zoneName string) bool {
 func (s *service) initConnectors() {
 	if s.nvmeConnector == nil {
 		nvmeConnectorParams := gobrick.NVMeConnectorParams{
-			Chroot: s.opts.NodeChrootPath,
+			Chroot:      s.opts.NodeChrootPath,
+			NVMeCLIPath: s.opts.NVMeCLIPath,
 		}
 		s.nvmeConnector = gobrick.NewNVMeConnector(nvmeConnectorParams)
 	}
@@ -2828,6 +3265,9 @@ func (s *service) initConnectors() {
 	if s.nvmeLib == nil {
 		nvmeOptions := map[string]string{
 			"chrootDirectory": s.opts.NodeChrootPath,
+		}
+		if s.opts.NVMeCLIPath != "" {
+			nvmeOptions[gonvme.NVMeCLIBinaryPath] = s.opts.NVMeCLIPath
 		}
 		s.nvmeLib = gonvme.NewNVMe(nvmeOptions)
 	}
@@ -3129,6 +3569,56 @@ func GetOperationInterceptor() grpc.UnaryServerInterceptor {
 	return globalOperationInterceptor
 }
 
+// initMigrationHook initializes s.migrationHook for node pods when the
+// required Kubernetes client and node name are available. It is called
+// unconditionally from BeforeServe so that migration Kubernetes Events,
+// PV cutover-timestamp annotations, and structured migration logs all
+// function in every deployment, regardless of whether the shared Prometheus
+// metrics server (X_CSI_METRICS_ENABLED) is enabled.
+//
+// A private Prometheus registry is used so that the downtime histogram is
+// always available to ObserveDowntime. When the shared metrics server IS
+// enabled, startCollectors subsequently calls RegisterMetricsWithRegistry to
+// wire the metric into the shared /metrics endpoint as well.
+//
+// The method is idempotent: a second call is a no-op if the hook is already set.
+// If no K8s client or node name is available, initialization is skipped and the
+// hook remains nil — all call sites in NodePublish/NodeUnpublish guard with
+// `s.migrationHook != nil` before calling, so the behaviour is safe.
+func (s *service) initMigrationHook(ctx context.Context) {
+	if !s.isNodeMode() || s.migrationHook != nil {
+		return
+	}
+	nodeName := os.Getenv(EnvKubeNodeName)
+	if nodeName == "" {
+		return
+	}
+	cs := K8sClientset
+	if cs == nil {
+		cs = k8sutils.Clientset
+	}
+	if cs == nil {
+		csmlog.WithContext(ctx).Warn("initMigrationHook: no Kubernetes client available; " +
+			"migration Kubernetes Events and PV annotations will be unavailable")
+		return
+	}
+
+	migBroadcaster := record.NewBroadcaster()
+	migBroadcaster.StartRecordingToSink(&typedcorev1.EventSinkImpl{
+		Interface: cs.CoreV1().Events(""),
+	})
+	migRecorder := migBroadcaster.NewRecorder(scheme.Scheme, corev1.EventSource{Component: Name + ".migration"})
+	// Use a private registry for now. If the shared metrics server starts,
+	// startCollectors will call RegisterMetricsWithRegistry to expose the
+	// metric on the shared /metrics endpoint.
+	s.migrationHook = preflightPkg.NewMigrationHook(cs, migRecorder, prometheus.NewRegistry(), nodeName)
+	csmlog.WithContext(ctx).Infof("initMigrationHook: initialized MigrationHook for node %s", nodeName)
+	go func() {
+		<-ctx.Done()
+		migBroadcaster.Shutdown()
+	}()
+}
+
 // startCollectors initializes and starts all PowerFlex collectors.
 func (s *service) startCollectors(ctx context.Context) {
 	csmlog.WithContext(ctx).Infof("startCollectors: starting collector initialization")
@@ -3249,6 +3739,54 @@ func (s *service) startCollectors(ctx context.Context) {
 		})
 	}
 
+	// Register the migration PreflightCollector (FR-6.1).
+	// Reads Node annotations written by preflight Jobs and exposes:
+	//   csm_migration_node_status (gauge: 0=pending/unknown, 1=ready, 2=not-ready)
+	//   csm_migration_preflight_duration_seconds (histogram)
+	// DriverStartupAnnotator publishes one-shot driver startup annotations for labeled nodes.
+	// PreflightCollector only reads annotations for metrics.
+	//
+	// MigrationHook initialization: the hook was already created unconditionally
+	// by initMigrationHook in BeforeServe, so here we either re-register the
+	// existing hook's downtime metric with the shared registry (normal case) or
+	// create the hook from scratch if initMigrationHook was unable to run.
+	if s.isNodeMode() {
+		nodeName := os.Getenv(EnvKubeNodeName)
+		if nodeName != "" {
+			cs := K8sClientset
+			if cs == nil {
+				cs = k8sutils.Clientset
+			}
+			if cs != nil {
+				pc := preflightPkg.NewPreflightCollector(cs, nodeName, reg)
+				baseManager.Register(pc)
+				csmlog.WithContext(ctx).Infof("startCollectors: registered PreflightCollector for node %s", nodeName)
+
+				if s.migrationHook == nil {
+					// initMigrationHook did not run (e.g. K8s client became available
+					// after BeforeServe). Create the hook now with the shared registry.
+					migBroadcaster := record.NewBroadcaster()
+					migBroadcaster.StartRecordingToSink(&typedcorev1.EventSinkImpl{
+						Interface: cs.CoreV1().Events(""),
+					})
+					migRecorder := migBroadcaster.NewRecorder(scheme.Scheme, corev1.EventSource{Component: Name + ".migration"})
+					s.migrationHook = preflightPkg.NewMigrationHook(cs, migRecorder, reg, nodeName)
+					csmlog.WithContext(ctx).Infof("startCollectors: initialized MigrationHook for node %s", nodeName)
+					go func() {
+						<-ctx.Done()
+						migBroadcaster.Shutdown()
+					}()
+				} else {
+					// Hook already initialized by initMigrationHook with a private
+					// registry. Re-register its downtime metric with the shared
+					// registry so it appears on the /metrics endpoint.
+					s.migrationHook.RegisterMetricsWithRegistry(reg)
+					csmlog.WithContext(ctx).Infof("startCollectors: re-registered MigrationHook metrics with shared registry for node %s", nodeName)
+				}
+			}
+		}
+	}
+
 	if len(baseManager.Collectors()) > 0 {
 		s.collectorManager = baseManager
 		s.collectorManager.Start(ctx, collectorInterval)
@@ -3337,6 +3875,7 @@ func (s *service) startCollectors(ctx context.Context) {
 		} else {
 			startArrayCollectors(ctx)
 		}
+
 	} else {
 		csmlog.WithContext(ctx).Infof("startCollectors: skipping array collectors in node mode")
 	}

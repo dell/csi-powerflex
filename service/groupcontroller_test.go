@@ -1040,3 +1040,45 @@ func TestGetVolumeGroupSnapshot_InvalidSnapshotID(t *testing.T) {
 	assert.Equal(t, codes.InvalidArgument, st.Code())
 	assert.Contains(t, st.Message(), "is not part of group snapshot")
 }
+
+// ── DeleteVolumeGroupSnapshot — idempotent empty CG (line 198) ───────────────
+
+func TestDeleteVolumeGroupSnapshot_EmptyCG_Idempotent(t *testing.T) {
+	// sysID must have no dashes; parseGroupSnapshotID splits on the first "-"
+	const sysID = "sysdelempty"
+	const cgID = "cg-empty"
+
+	// Server returns empty volume list → cgVols will be empty → idempotent OK
+	svc, server := setupGCVolumesTestService(t, sysID, map[string]*siotypes.Volume{})
+	defer server.Close()
+
+	gc := &groupControllerService{s: svc}
+	req := &csi.DeleteVolumeGroupSnapshotRequest{
+		GroupSnapshotId: sysID + "-" + cgID,
+	}
+
+	resp, err := gc.DeleteVolumeGroupSnapshot(context.Background(), req)
+	assert.NoError(t, err)
+	assert.NotNil(t, resp)
+}
+
+// ── GetVolumeGroupSnapshot — empty CG → NotFound (line 271) ──────────────────
+
+func TestGetVolumeGroupSnapshot_EmptyCG_NotFound(t *testing.T) {
+	const sysID = "sys-get-notfound"
+	const cgID = "cg-notfound"
+
+	svc, server := setupGCVolumesTestService(t, sysID, map[string]*siotypes.Volume{})
+	defer server.Close()
+
+	gc := &groupControllerService{s: svc}
+	req := &csi.GetVolumeGroupSnapshotRequest{
+		GroupSnapshotId: sysID + "-" + cgID,
+	}
+
+	resp, err := gc.GetVolumeGroupSnapshot(context.Background(), req)
+	assert.Error(t, err)
+	assert.Nil(t, resp)
+	st, _ := status.FromError(err)
+	assert.Equal(t, codes.NotFound, st.Code())
+}

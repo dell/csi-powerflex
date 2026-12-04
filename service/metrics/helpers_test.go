@@ -16,10 +16,25 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // U-PFX-20: DefaultMetricsPort must equal :9090 (migrated from :8443)
 func TestDefaultMetricsPort_Is9090(t *testing.T) {
 	assert.Equal(t, ":9090", DefaultMetricsPort,
 		"DefaultMetricsPort must be :9090 to align with all other CSM components (migrated from :8443)")
+}
+
+// TestFormatMetricsAddr_EmptyString verifies that an empty address returns DefaultMetricsPort.
+func TestFormatMetricsAddr_EmptyString(t *testing.T) {
+	assert.Equal(t, DefaultMetricsPort, FormatMetricsAddr(""),
+		"empty string must resolve to the default metrics port")
+}
+
+// TestSharedMetricsServer_GetRegistry_ReturnsNonNil verifies that GetRegistry
+// returns the non-nil prometheus.Registerer backing the server.
+func TestSharedMetricsServer_GetRegistry_ReturnsNonNil(t *testing.T) {
+	s := NewSharedMetricsServer()
+	reg := s.GetRegistry()
+	require.NotNil(t, reg, "GetRegistry() must return a non-nil prometheus.Registerer")
 }

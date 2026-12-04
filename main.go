@@ -20,9 +20,11 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 
 	"github.com/dell/csi-powerflex/v2/k8sutils"
+	"github.com/dell/csi-powerflex/v2/preflight"
 	"github.com/dell/csi-powerflex/v2/provider"
 	"github.com/dell/csi-powerflex/v2/service"
 	"github.com/dell/gocsi"
@@ -42,6 +44,16 @@ var ManifestSemver string
 func main() {
 	setEnvsFunc()
 	initFlagsFunc()
+
+	// Preflight mode runs independently — it does not need array config,
+	// driver config params, or the CSI gRPC server. Check it before
+	// checkConfigsFunc so the Job doesn't need --array-config flags.
+	if done, err := preflightCheckFunc(); done {
+		if err != nil {
+			forceExit()
+		}
+		return
+	}
 
 	if ManifestSemver != "" {
 		service.ManifestSemver = ManifestSemver
@@ -81,6 +93,86 @@ var checkConfigsFunc = func() error {
 	service.DriverConfigParamsFile = *flags.driverConfigParamsfile
 	service.KubeConfig = *flags.kubeconfig
 	return nil
+}
+
+// preflightCheckFunc handles the preflight mode early — before config validation.
+// Preflight does not need --driver-config-params or leader election.
+// It runs host-level checks (kernel modules, nvme-cli, multipath) and reads the
+// CSI driver's array-level check results from CSINode topology keys.
+// Returns (true, nil) on success, (true, err) on failure, (false, nil) to continue.
+var preflightCheckFunc = func() (bool, error) {
+	mode := os.Getenv(gocsi.EnvVarMode)
+
+	switch mode {
+	case "preflight":
+		// Per-node preflight: runs host-level checks + reads driver array status.
+		// Created by the orchestrator Job — one per target node.
+		fmt.Fprintf(os.Stdout, "PowerFlex CSI Plugin starting in preflight validation mode.\n")
+
+		nodeName := os.Getenv(service.EnvKubeNodeName)
+		if nodeName == "" {
+			fmt.Fprintf(os.Stderr, "ERROR: X_CSI_POWERFLEX_KUBE_NODE_NAME must be set for preflight mode\n")
+			return true, fmt.Errorf("node name is required for preflight mode")
+		}
+
+		// H7 fix: a clientset failure must be fatal in preflight mode.
+		// Without a clientset the Job exits 0 having written no annotations,
+		// which the orchestrator would score as PASS (empty annotation) if we
+		// kept the old WARNING-and-continue path.
+		if err := k8sutils.CreateKubeClientSet(); err != nil {
+			fmt.Fprintf(os.Stderr, "ERROR: Could not create Kubernetes clientset: %v\n", err)
+			return true, fmt.Errorf("failed to create Kubernetes clientset for preflight mode: %w", err)
+		}
+
+		ctx := context.Background()
+		if err := preflight.RunPreflight(ctx, nodeName, k8sutils.Clientset); err != nil {
+			return true, fmt.Errorf("preflight validation failed: %w", err)
+		}
+		return true, nil
+
+	case "preflight-orchestrator":
+		// Orchestrator mode: discovers labeled nodes, creates per-node Jobs, waits, reports.
+		// This is what the customer applies — one Job that handles everything.
+		fmt.Fprintf(os.Stdout, "PowerFlex CSI Plugin starting in preflight orchestrator mode.\n")
+
+		if err := k8sutils.CreateKubeClientSet(); err != nil {
+			return true, fmt.Errorf("failed to create Kubernetes clientset: %w", err)
+		}
+
+		// Read own pod's image so child Jobs use the same image automatically.
+		namespace := os.Getenv(service.EnvDriverNamespace)
+		if namespace == "" {
+			namespace = "vxflexos"
+		}
+		// The image is the same binary we're running in — the child Jobs need it.
+		// CSI_DRIVER_IMAGE must be set in the Job YAML (see samples/preflight/preflight-job.yaml).
+		image := os.Getenv("CSI_DRIVER_IMAGE")
+		if image == "" {
+			fmt.Fprintf(os.Stderr, "ERROR: CSI_DRIVER_IMAGE must be set for preflight-orchestrator mode\n")
+			return true, fmt.Errorf("CSI_DRIVER_IMAGE is required")
+		}
+		sa := os.Getenv("CSI_SERVICE_ACCOUNT")
+		if sa == "" {
+			sa = "vxflexos-preflight"
+		}
+
+		// Read optional batch size (FR-PREFLIGHT-9: configurable concurrency).
+		var orchBatchSize int
+		if bs := os.Getenv("CSI_PREFLIGHT_BATCH_SIZE"); bs != "" {
+			if v, parseErr := strconv.Atoi(bs); parseErr == nil && v > 0 {
+				orchBatchSize = v
+			}
+		}
+
+		ctx := context.Background()
+		if err := preflight.RunOrchestrator(ctx, k8sutils.Clientset, image, namespace, sa, orchBatchSize); err != nil {
+			return true, fmt.Errorf("preflight orchestrator failed: %w", err)
+		}
+		return true, nil
+
+	default:
+		return false, nil
+	}
 }
 
 var preInitCheckFunc = func() (bool, error) {

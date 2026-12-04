@@ -1,3 +1,11 @@
+:lock: **Important Notice**
+
+Starting with **Container Storage Module (CSM) 1.19**, the official GitHub repository is the [container-storage-modules](https://github.com/dell/container-storage-modules). The existing standalone GitHub repositories will be deprecated beginning with **CSM 1.21**.
+
+| Current repo location | Monorepo location |
+|----------------------|-------------------|
+| [csi-powerflex](https://github.com/dell/csi-powerflex) | `src/csi-powerflex` |
+
 # CSI Driver for Dell PowerFlex
 
 [![Go Report Card](https://goreportcard.com/badge/github.com/dell/csi-powerflex?style=flat-square)](https://goreportcard.com/report/github.com/dell/csi-vxflexos)

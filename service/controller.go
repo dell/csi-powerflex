@@ -160,7 +160,14 @@ const (
 	HeaderCSIPluginIdentifier = "x-csi-plugin-id"
 )
 
-var interestingParameters = [...]string{0: "FsType", 1: KeyMkfsFormatOption, 2: KeyBandwidthLimitInKbps, 3: KeyIopsLimit}
+var interestingParameters = [...]string{
+	0: CSIPersistentVolumeName,
+	1: "FsType",
+	2: KeyMkfsFormatOption,
+	3: KeyXFSFormatVersion,
+	4: KeyBandwidthLimitInKbps,
+	5: KeyIopsLimit,
+}
 
 // ZoneContent represents the content of an availability zone mapping.
 type ZoneContent struct {
@@ -233,9 +240,28 @@ func (s *service) CreateVolume(
 	var fsType string
 	if len(req.VolumeCapabilities) != 0 {
 		fsType = req.VolumeCapabilities[0].GetMount().GetFsType()
-		if fsType == "nfs" {
-			isNFS = true
+	}
+	if fsType == "" {
+		for _, key := range []string{KeyFsType, "csi.storage.k8s.io/fstype", "FsType"} {
+			if value := params[key]; value != "" {
+				fsType = value
+				break
+			}
 		}
+	}
+	if fsType == "nfs" {
+		isNFS = true
+	}
+	xfsFormatVersion := params[KeyXFSFormatVersion]
+	if err := validateXFSFormatVersionParameter(xfsFormatVersion); err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+	if err := validatePowerFlexXFSFormatOptions(
+		fsType,
+		xfsFormatVersion,
+		params[KeyMkfsFormatOption],
+	); err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
 
 	// validate AccessibleTopology
@@ -697,6 +723,7 @@ func (s *service) CreateVolume(
 				}
 
 				cloneResponse.Volume.AccessibleTopology = volumeTopology
+				copyInterestingParameters(params, cloneResponse.Volume.VolumeContext)
 				if zoneTopology && matchedZoneName != "" {
 					cloneResponse.Volume.VolumeContext["zone"] = matchedZoneName
 					cloneResponse.Volume.VolumeContext["protectionDomain"] = protectionDomain
@@ -713,6 +740,7 @@ func (s *service) CreateVolume(
 				}
 
 				snapshotVolumeResponse.Volume.AccessibleTopology = volumeTopology
+				copyInterestingParameters(params, snapshotVolumeResponse.Volume.VolumeContext)
 				if zoneTopology && matchedZoneName != "" {
 					snapshotVolumeResponse.Volume.VolumeContext["zone"] = matchedZoneName
 					snapshotVolumeResponse.Volume.VolumeContext["protectionDomain"] = protectionDomain
@@ -950,6 +978,9 @@ func validateQuotaParameters(path, softLimit, gracePeriod, fsID string) (int64, 
 
 // Copies the interesting parameters to the output map.
 func copyInterestingParameters(parameters, out map[string]string) {
+	if parameters == nil || out == nil {
+		return
+	}
 	for _, str := range interestingParameters {
 		if parameters[str] != "" {
 			out[str] = parameters[str]
