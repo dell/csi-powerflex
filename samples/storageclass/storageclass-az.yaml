@@ -36,6 +36,9 @@ parameters:
   # Else defaultFsType value mentioned in values.yaml
   # will be used as default value
   csi.storage.k8s.io/fstype: xfs
+  # Optional XFS format version: "v4" or "v5".
+  # Omit this parameter to use the default XFS V5 behavior.
+  # xfsFormatVersion: "v5"
   # Limit the volume network bandwidth
   # Value is a positive number in granularity of 1024 Kbps; 0 = unlimited
   # Allowed values: one string for bandwidth limit in Kbps

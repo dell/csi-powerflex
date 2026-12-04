@@ -930,7 +930,9 @@ func TestConfigureAutoBlockProtocol(t *testing.T) {
 				},
 			}
 
-			svc.configureAutoBlockProtocol(context.Background(), tt.version, tt.nvmeInitiators)
+			if err := svc.configureAutoBlockProtocol(context.Background(), tt.version, tt.nvmeInitiators); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
 
 			if svc.useSDC != tt.expectedUseSDC {
 				t.Errorf("expected useSDC=%v, got %v", tt.expectedUseSDC, svc.useSDC)
@@ -3592,6 +3594,55 @@ func TestUpdateConfigMap_FileNotFound(_ *testing.T) {
 	svc.updateConfigMap(svc.getIPAddressByInterface, "/nonexistent/config/file.yaml")
 }
 
+// TestUpdateConfigMap_UsesDriverNamespace verifies that the ConfigMap Update
+// call targets DriverNamespace and not the hardcoded legacy "vxflexos" namespace.
+// Regression test for: ConfigMaps("vxflexos").Update should be ConfigMaps(DriverNamespace).Update
+func TestUpdateConfigMap_UsesDriverNamespace(t *testing.T) {
+	const customNS = "my-powerflex-ns"
+
+	// Override DriverNamespace to something other than the legacy default.
+	origNS := DriverNamespace
+	DriverNamespace = customNS
+	defer func() { DriverNamespace = origNS }()
+
+	t.Setenv("RELEASE_NAME", "pfx")
+
+	// Create the ConfigMap only in customNS; nothing exists in "vxflexos".
+	// (No driver-config-params.yaml key → the yaml block is skipped, so the
+	// Update is reached regardless of interface resolution.)
+	configMap := &v1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "pfx-config-params",
+			Namespace: customNS,
+		},
+		Data: map[string]string{},
+	}
+	clientSet := fake.NewSimpleClientset(configMap)
+
+	origClientset := K8sClientset
+	K8sClientset = clientSet
+	defer func() { K8sClientset = origClientset }()
+
+	// Write a minimal config file: node name does not match KubeNodeName so
+	// updateInterfaceNamesWithIPs stays empty; the function still issues the
+	// Get + Update round-trip.
+	dir := t.TempDir()
+	cfgFile := dir + "/config.yaml"
+	require.NoError(t, os.WriteFile(cfgFile, []byte("interfaceNames:\n  other-node: eth0\n"), 0o600))
+
+	svc := &service{opts: Opts{KubeNodeName: "worker-1"}}
+	svc.updateConfigMap(svc.getIPAddressByInterface, cfgFile)
+
+	// Inspect the recorded fake-client actions: the Update must target customNS,
+	// not "vxflexos".
+	for _, action := range clientSet.Actions() {
+		if action.GetVerb() == "update" && action.GetResource().Resource == "configmaps" {
+			assert.Equal(t, customNS, action.GetNamespace(),
+				"ConfigMap Update must use DriverNamespace, not a hardcoded namespace")
+		}
+	}
+}
+
 // ── isNFSEnabled ──────────────────────────────────────────────────────
 // Cover: systemProbeAll returns error → isNFSEnabled returns that error (line 1152-1153).
 
@@ -3653,4 +3704,178 @@ func TestGetPlatformVersion_GetVersionError(t *testing.T) {
 	svc := &service{adminClients: map[string]*sio.Client{"sysVerErr": client}}
 	_, err := svc.GetPlatformVersion("sysVerErr")
 	assert.Error(t, err)
+}
+
+// ── initMigrationHook ─────────────────────────────────────────────────────
+
+// TestInitMigrationHook_InitializesInNodeMode verifies the hook is created on
+// a node pod when K8s client and node name are both available.
+func TestInitMigrationHook_InitializesInNodeMode(t *testing.T) {
+	orig := K8sClientset
+	defer func() { K8sClientset = orig }()
+	t.Setenv(EnvKubeNodeName, "worker-01")
+	K8sClientset = fake.NewSimpleClientset()
+
+	svc := &service{mode: "node"}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	svc.initMigrationHook(ctx)
+
+	assert.NotNil(t, svc.migrationHook, "hook must be initialized on node pod when K8s client is available")
+}
+
+// TestInitMigrationHook_SkipsControllerMode verifies the hook is NOT created on
+// a controller pod.
+func TestInitMigrationHook_SkipsControllerMode(t *testing.T) {
+	orig := K8sClientset
+	defer func() { K8sClientset = orig }()
+	t.Setenv(EnvKubeNodeName, "worker-01")
+	K8sClientset = fake.NewSimpleClientset()
+
+	svc := &service{mode: "controller"}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	svc.initMigrationHook(ctx)
+
+	assert.Nil(t, svc.migrationHook, "hook must not be initialized on controller pods")
+}
+
+// TestInitMigrationHook_SkipsWhenNoNodeName verifies the hook is not created
+// when no node name env var is set.
+func TestInitMigrationHook_SkipsWhenNoNodeName(t *testing.T) {
+	orig := K8sClientset
+	defer func() { K8sClientset = orig }()
+	t.Setenv(EnvKubeNodeName, "")
+	K8sClientset = fake.NewSimpleClientset()
+
+	svc := &service{mode: "node"}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	svc.initMigrationHook(ctx)
+
+	assert.Nil(t, svc.migrationHook, "hook must not be initialized when node name is empty")
+}
+
+// TestInitMigrationHook_SkipsWhenNoClient verifies the hook is not created
+// when no Kubernetes client is available.
+func TestInitMigrationHook_SkipsWhenNoClient(t *testing.T) {
+	orig := K8sClientset
+	origUtil := k8sutils.Clientset
+	defer func() {
+		K8sClientset = orig
+		k8sutils.Clientset = origUtil
+	}()
+	t.Setenv(EnvKubeNodeName, "worker-01")
+	K8sClientset = nil
+	k8sutils.Clientset = nil
+
+	svc := &service{mode: "node"}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	svc.initMigrationHook(ctx)
+
+	assert.Nil(t, svc.migrationHook, "hook must not be initialized when no K8s client is available")
+}
+
+// TestInitMigrationHook_Idempotent verifies that calling initMigrationHook a
+// second time does not replace an already-initialized hook.
+func TestInitMigrationHook_Idempotent(t *testing.T) {
+	orig := K8sClientset
+	defer func() { K8sClientset = orig }()
+	t.Setenv(EnvKubeNodeName, "worker-01")
+	K8sClientset = fake.NewSimpleClientset()
+
+	svc := &service{mode: "node"}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	svc.initMigrationHook(ctx)
+	first := svc.migrationHook
+
+	svc.initMigrationHook(ctx)
+	assert.Equal(t, first, svc.migrationHook, "second initMigrationHook call must not replace the existing hook")
+}
+
+// TestStartCollectors_ReRegistersHookMetrics verifies that when the hook was
+// already created by initMigrationHook, startCollectors takes the
+// re-registration path instead of re-creating the hook.
+func TestStartCollectors_ReRegistersHookMetrics(t *testing.T) {
+	orig := K8sClientset
+	defer func() { K8sClientset = orig }()
+	t.Setenv(EnvKubeNodeName, "worker-01")
+	K8sClientset = fake.NewSimpleClientset(&v1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: "worker-01"},
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	srv := svcmetrics.NewSharedMetricsServer()
+	svc := &service{
+		mode:          "node",
+		metricsServer: srv,
+		adminClients:  map[string]*sio.Client{},
+	}
+
+	// Simulate what BeforeServe does: initMigrationHook first.
+	svc.initMigrationHook(ctx)
+	hookBefore := svc.migrationHook
+	require.NotNil(t, hookBefore, "pre-condition: initMigrationHook must have created the hook")
+
+	// Now startCollectors should re-register rather than recreate.
+	svc.startCollectors(ctx)
+
+	assert.Equal(t, hookBefore, svc.migrationHook,
+		"startCollectors must reuse the hook created by initMigrationHook, not replace it")
+}
+
+// TestInitMigrationHook_MetricsDisabledNodePublishNotPanics verifies that when
+// metrics are disabled (hook initialised via initMigrationHook rather than
+// startCollectors), the node-publish migration path does not panic when the
+// hook methods are called with a nil migrationHook check guard. The test
+// creates a service with the hook set directly (simulating initMigrationHook)
+// and confirms that an NVMe publish with a PV name proceeds without panicking.
+func TestInitMigrationHook_MetricsDisabledNodePublishNotPanics(t *testing.T) {
+	orig := K8sClientset
+	defer func() { K8sClientset = orig }()
+	K8sClientset = fake.NewSimpleClientset()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	svc := &service{mode: "node"}
+	t.Setenv(EnvKubeNodeName, "worker-01")
+	svc.initMigrationHook(ctx)
+
+	require.NotNil(t, svc.migrationHook, "hook must be set for this test")
+	// Verifying NodePublishMigrationCheck is callable without panic when PV does
+	// not exist (K8s fake returns not-found).
+	_, err := svc.migrationHook.NodePublishMigrationCheck(ctx, "nonexistent-pv")
+	assert.Error(t, err, "PV not found should produce an error, not a panic")
+}
+
+// TestInitMigrationHook_MetricsDisabledNodeUnpublishNotPanics confirms that
+// OnNodeUnpublish can be called on a hook that was initialized without the
+// shared metrics registry (i.e. metrics disabled) without panicking.
+func TestInitMigrationHook_MetricsDisabledNodeUnpublishNotPanics(t *testing.T) {
+	orig := K8sClientset
+	defer func() { K8sClientset = orig }()
+	K8sClientset = fake.NewSimpleClientset()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	svc := &service{mode: "node"}
+	t.Setenv(EnvKubeNodeName, "worker-01")
+	svc.initMigrationHook(ctx)
+
+	require.NotNil(t, svc.migrationHook, "hook must be set for this test")
+	// OnNodeUnpublish with no PVC reference is a nil-safe no-op.
+	assert.NotPanics(t, func() {
+		svc.migrationHook.OnNodeUnpublish(ctx, "", nil)
+	}, "OnNodeUnpublish on a hook initialised without shared registry must not panic")
 }

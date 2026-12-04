@@ -13,7 +13,6 @@
 # some arguments that must be supplied
 ARG GOIMAGE
 ARG BASEIMAGE
-ARG VERSION="2.18.0"
 
 # Stage to build the driver
 FROM $GOIMAGE AS builder
@@ -28,6 +27,7 @@ RUN make build-binary IMAGE_VERSION=$VERSION
 # Stage to build the driver image
 FROM $BASEIMAGE AS final
 ARG VERSION
+ARG RELEASE
 ENTRYPOINT ["/csi-vxflexos.sh"]
 # copy in the driver
 COPY --from=builder /go/src/csi-vxflexos /
@@ -38,7 +38,7 @@ LABEL vendor="Dell Technologies" \
     name="csi-powerflex" \
     summary="CSI Driver for Dell EMC PowerFlex" \
     description="CSI Driver for provisioning persistent storage from Dell EMC PowerFlex" \
-    release="1.18.0" \
+    release=$RELEASE \
     version=$VERSION \
     license="Apache-2.0"
 COPY ./licenses /licenses

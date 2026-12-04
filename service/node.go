@@ -26,6 +26,7 @@ import (
 	"strings"
 	"time"
 
+	preflightPkg "github.com/dell/csi-powerflex/v2/preflight"
 	"github.com/dell/csmlog"
 	"github.com/dell/gofsutil"
 	"github.com/dell/goscaleio"
@@ -34,6 +35,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
+	"k8s.io/apimachinery/pkg/types"
 )
 
 var (
@@ -295,8 +297,37 @@ func (s *service) NodePublishVolume(
 	}
 
 	if s.useNVME {
+		// FR-6.2 / FR-6.1: Migration cutover detection (ER FR-4.2 / FR-6.2).
+		// CutoverStarted was already emitted by NodeUnpublish on the SDC node.
+		// Here we emit CutoverCompleted and record the real end-to-end downtime
+		// (T2 - T1) where T1 was stamped on the PV annotation by NodeUnpublish.
+		isMigration := false
+
+		// Extract PV/PVC/Pod names from the volume context populated by the CO.
+		pvName := pvNameFromVolumeContext(volumeContext, req.GetTargetPath())
+		podName := volumeContext["csi.storage.k8s.io/pod.name"]
+		podNamespace := volumeContext["csi.storage.k8s.io/pod.namespace"]
+		podUID := types.UID(volumeContext["csi.storage.k8s.io/pod.uid"])
+
+		var pvcName, pvcNamespace string
+		var pvcUID types.UID
+		if s.migrationHook != nil && pvName != "" {
+			mig, migErr := s.migrationHook.NodePublishMigrationCheck(ctx, pvName)
+			if migErr != nil {
+				csmlog.WithContext(ctx).Warnf("migration check failed for PV %s: %v", pvName, migErr)
+			}
+			if mig {
+				isMigration = true
+				pvcNamespace, pvcName, pvcUID = s.migrationHook.PVCRefFromPV(ctx, pvName)
+			}
+		}
+
 		nguid, err := buildNGUID(volID, systemID)
 		if err != nil {
+			if isMigration && s.migrationHook != nil {
+				podRef := preflightPkg.CreatePodReference(podNamespace, podName, podUID)
+				s.migrationHook.OnNodePublishFailed(pvName, podRef, fmt.Sprintf("failed to build NGUID: %s", err.Error()))
+			}
 			return nil, status.Errorf(codes.Internal, "failed to build NGUID: %s", err.Error())
 		}
 
@@ -304,11 +335,27 @@ func (s *service) NodePublishVolume(
 		if err != nil || symlinkPath == "" {
 			errmsg := fmt.Sprintf("device path not found for nguid %s: %s", nguid, err)
 			csmlog.WithContext(ctx).Error(errmsg)
+			if isMigration && s.migrationHook != nil {
+				podRef := preflightPkg.CreatePodReference(podNamespace, podName, podUID)
+				s.migrationHook.OnNodePublishFailed(pvName, podRef, errmsg)
+			}
 			return nil, status.Error(codes.NotFound, errmsg)
 		}
 
 		if err := publishNVMEVolume(req, reqID, symlinkPath); err != nil {
+			if isMigration && s.migrationHook != nil {
+				podRef := preflightPkg.CreatePodReference(podNamespace, podName, podUID)
+				s.migrationHook.OnNodePublishFailed(pvName, podRef, err.Error())
+			}
 			return nil, err
+		}
+
+		// NVMe mount succeeded — emit CutoverCompleted, PostValidationPassed,
+		// and record real end-to-end workload downtime (T2 - T1 from PV annotation).
+		if isMigration && s.migrationHook != nil {
+			pvcRef := preflightPkg.CreatePVCReference(pvcNamespace, pvcName, pvcUID)
+			podRef := preflightPkg.CreatePodReference(podNamespace, podName, podUID)
+			s.migrationHook.OnNodePublishComplete(ctx, pvName, pvcRef, podRef, systemID)
 		}
 	} else {
 		sdcMappedVol, err := s.getSDCMappedVol(volID, systemID, publishGetMappedVolMaxRetry)
@@ -457,6 +504,30 @@ func (s *service) NodeUnpublishVolume(
 
 		// Idempotent need to return ok if not published
 		return &csi.NodeUnpublishVolumeResponse{}, nil
+	}
+
+	// FR-6.2 / FR-6.1: Migration cutover — check BEFORE the SDC mapping lookup.
+	// During a normal Kubernetes drain, ControllerUnpublishVolume runs first and
+	// removes the SDC mapping. getSDCMappedVol then fails and returns early. If
+	// the migration hook only ran after a successful unpublishVolume the cutover
+	// timestamp would never be stamped on drained nodes and downtime measurement
+	// would be lost. By running the check here — before getSDCMappedVol — the
+	// CutoverStarted event and AnnotationCutoverStartTimestamp are always recorded
+	// regardless of whether the SDC mapping is still present.
+	// Non-blocking: failures are surfaced as Warning events, not errors.
+	if s.migrationHook != nil && !ephemeralVolume {
+		pvName := pvNameFromVolumeContext(nil, req.GetTargetPath())
+		if pvName != "" {
+			isMig, migErr := s.migrationHook.NodeUnpublishMigrationCheck(ctx, pvName)
+			if migErr != nil {
+				csmlog.WithContext(ctx).Warnf("migration check failed for PV %s: %v", pvName, migErr)
+			}
+			if isMig {
+				pvcNamespace, pvcName, pvcUID := s.migrationHook.PVCRefFromPV(ctx, pvName)
+				pvcRef := preflightPkg.CreatePVCReference(pvcNamespace, pvcName, pvcUID)
+				s.migrationHook.OnNodeUnpublish(ctx, pvName, pvcRef)
+			}
+		}
 	}
 
 	sdcMappedVol, err := s.getSDCMappedVol(volID, systemID, unpublishGetMappedVolMaxRetry)
@@ -1038,6 +1109,16 @@ func (s *service) NodeGetInfo(
 	}
 
 	csmlog.Debugf("NodeId: %v\n", nodeID)
+
+	// Write migration readiness annotation after populateNodeTopology has run.
+	// This is the authoritative check: it verifies that the -nvmetcp topology
+	// key was actually inserted into the topology map (which only happens when
+	// discoverNVMeTargets succeeded inside populateNodeTopology).  Writing here
+	// rather than in BeforeServe ensures the annotation reflects the real state
+	// of the K8s topology layer, not an independent pre-flight discovery call
+	// whose result might differ from what populateNodeTopology ultimately set.
+	s.checkNVMeTopologyReadiness(ctx, topology, matchedSystems)
+
 	return &csi.NodeGetInfoResponse{
 		NodeId: nodeID,
 		AccessibleTopology: &csi.Topology{
@@ -1440,4 +1521,39 @@ func getNodelabels(ctx context.Context, s *service) (map[string]string, error) {
 
 func getNodeUID(ctx context.Context, s *service) (string, error) {
 	return s.GetNodeUID(ctx)
+}
+
+// pvNameFromVolumeContext extracts the PV name from TargetPath or VolumeContext.
+//
+// Resolution order (most reliable first):
+//  1. Parse TargetPath — the Kubernetes kubelet encodes the actual PV name in
+//     the target mount path at:
+//     Filesystem volumes: .../kubernetes.io~csi/<PV-NAME>/mount
+//     Raw Block volumes:  .../kubernetes.io~csi/<PV-NAME>   (PV name is terminal)
+//     This is always the real PV name regardless of provisioner name length.
+//  2. Fall back to volumeContext["Name"] — CreateVolume stores the request name
+//     truncated to 31 chars, which may differ from the PV name when the
+//     provisioner assigns a name longer than 31 characters (e.g. pvc-<uuid>).
+//     Errors from PV lookups using this value are logged, not silently discarded.
+//
+// Returns "" if neither source yields a non-empty name.
+func pvNameFromVolumeContext(volumeContext map[string]string, targetPath string) string {
+	// Primary: parse from TargetPath.
+	// For filesystem volumes the path ends .../kubernetes.io~csi/<pvName>/mount
+	// (i+2 < len(parts)). For raw block volumes (volumeMode: Block) kubelet
+	// passes the path ending directly with .../kubernetes.io~csi/<pvName>
+	// (len == i+2, so i+1 < len(parts) is the correct guard for both cases).
+	parts := strings.Split(filepath.ToSlash(targetPath), "/")
+	for i, p := range parts {
+		if p == "kubernetes.io~csi" && i+1 < len(parts) {
+			return parts[i+1]
+		}
+	}
+	// Fallback: volumeContext["Name"] (may be truncated — use only when targetPath parse fails).
+	if volumeContext != nil {
+		if name := volumeContext["Name"]; name != "" {
+			return name
+		}
+	}
+	return ""
 }

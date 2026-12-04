@@ -1,0 +1,228 @@
+# SDC-to-NVMe/TCP Migration Preflight Validation (OpenShift)
+#
+# This file contains everything needed to run preflight checks on OpenShift.
+# For vanilla Kubernetes (SLES, RHEL, Ubuntu), use preflight-job.yaml instead.
+#
+# Includes all resources from preflight-job.yaml plus:
+#   - SecurityContextConstraints (SCC) — allows read-only hostPath mounts
+#     for the preflight worker Pods while remaining non-privileged
+#   - ClusterRoleBinding to bind the SCC to the preflight ServiceAccount
+#
+# The SCC grants:
+#   - hostPath volumes (read-only, scoped to specific directories)
+#   - Non-root execution (runAsUser: MustRunAsNonRoot)
+#   - All capabilities dropped
+#   - RuntimeDefault seccomp profile
+#   - No host network, PID, IPC, or privilege escalation
+#
+# Usage:
+#   1. Label the nodes you want to validate:
+#        oc label node worker-01 migration-preflight=true
+#        oc label node worker-02 migration-preflight=true
+#
+#   2. Restart the affected CSI node pods after adding the labels. The driver
+#      publishes label-dependent transport/readiness state during pod startup:
+#
+#   3. Deploy (SCC + RBAC + Job in one step):
+#        oc apply -f preflight-job-openshift.yaml
+#
+#   4. Check orchestrator summary:
+#        oc logs job/preflight-orchestrator -n vxflexos
+#
+#   5. Check per-node results:
+#        oc logs job/preflight-<node-name> -n vxflexos
+#        oc describe node <node-name> | grep preflight
+#
+#   6. Clean up:
+#        oc delete -f preflight-job-openshift.yaml
+#        oc label node --all migration-preflight-
+#
+# NOTE: Change the namespace below if your deployment uses a namespace
+#       other than "vxflexos".
+---
+# ============================================================================
+# OpenShift SecurityContextConstraints
+# ============================================================================
+# Required on OpenShift so that the preflight worker Pods can mount read-only
+# host paths (/sbin, /lib64, /sys, /proc, etc.) without being privileged.
+apiVersion: security.openshift.io/v1
+kind: SecurityContextConstraints
+metadata:
+  name: csi-vxflexos-preflight
+priority: 10
+allowPrivilegedContainer: false
+allowHostNetwork: false
+allowHostPID: false
+allowHostIPC: false
+allowHostDirVolumePlugin: true
+allowPrivilegeEscalation: false
+readOnlyRootFilesystem: true
+requiredDropCapabilities:
+  - ALL
+runAsUser:
+  type: MustRunAsNonRoot
+seLinuxContext:
+  type: MustRunAs
+fsGroup:
+  type: RunAsAny
+supplementalGroups:
+  type: RunAsAny
+seccompProfiles:
+  - runtime/default
+volumes:
+  - configMap
+  - downwardAPI
+  - emptyDir
+  - hostPath
+  - projected
+  - secret
+allowedHostPaths:
+  - pathPrefix: /sbin
+    readOnly: true
+  - pathPrefix: /usr/sbin
+    readOnly: true
+  - pathPrefix: /usr/local/sbin
+    readOnly: true
+  - pathPrefix: /lib64
+    readOnly: true
+  - pathPrefix: /usr/lib64
+    readOnly: true
+  - pathPrefix: /lib
+    readOnly: true
+  - pathPrefix: /usr/lib
+    readOnly: true
+  - pathPrefix: /etc/os-release
+    readOnly: true
+  - pathPrefix: /sys
+    readOnly: true
+  - pathPrefix: /proc
+    readOnly: true
+---
+# Grant the preflight ServiceAccount permission to use this SCC.
+# This is separate from the ClusterRole below, which grants access to
+# Kubernetes nodes, events, and Jobs.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: system:openshift:scc:csi-vxflexos-preflight
+rules:
+  - apiGroups:
+      - security.openshift.io
+    resources:
+      - securitycontextconstraints
+    resourceNames:
+      - csi-vxflexos-preflight
+    verbs:
+      - use
+---
+# Bind the SCC to the preflight ServiceAccount.
+kind: ClusterRoleBinding
+apiVersion: rbac.authorization.k8s.io/v1
+metadata:
+  name: csi-vxflexos-preflight-scc
+subjects:
+  - kind: ServiceAccount
+    name: vxflexos-preflight
+    namespace: vxflexos
+roleRef:
+  kind: ClusterRole
+  name: system:openshift:scc:csi-vxflexos-preflight
+  apiGroup: rbac.authorization.k8s.io
+---
+# ============================================================================
+# RBAC — independent of the CSI driver
+# ============================================================================
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: vxflexos-preflight
+  namespace: vxflexos
+---
+kind: ClusterRole
+apiVersion: rbac.authorization.k8s.io/v1
+metadata:
+  name: vxflexos-preflight
+rules:
+  - apiGroups: [""]
+    resources: ["nodes"]
+    verbs: ["get", "list", "patch"]
+  - apiGroups: [""]
+    resources: ["events"]
+    verbs: ["create", "patch"]
+  - apiGroups: ["batch"]
+    resources: ["jobs"]
+    verbs: ["create", "delete", "get", "list", "watch"]
+---
+kind: ClusterRoleBinding
+apiVersion: rbac.authorization.k8s.io/v1
+metadata:
+  name: vxflexos-preflight
+subjects:
+  - kind: ServiceAccount
+    name: vxflexos-preflight
+    namespace: vxflexos
+roleRef:
+  kind: ClusterRole
+  name: vxflexos-preflight
+  apiGroup: rbac.authorization.k8s.io
+---
+# ============================================================================
+# Orchestrator Job
+# ============================================================================
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: preflight-orchestrator
+  namespace: vxflexos
+  labels:
+    app: migration-preflight
+    csi-vxflexos.dellemc.com/role: preflight-orchestrator
+spec:
+  backoffLimit: 0
+  template:
+    metadata:
+      labels:
+        app: migration-preflight
+        csi-vxflexos.dellemc.com/role: preflight-orchestrator
+    spec:
+      restartPolicy: Never
+      serviceAccountName: vxflexos-preflight
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: preflight-orchestrator
+          # IMPORTANT: keep this image tag in sync with the CSI_DRIVER_IMAGE env var below.
+          # Both must reference the same image:tag. The orchestrator uses this image for its
+          # own container AND passes CSI_DRIVER_IMAGE to the per-node worker Jobs it creates.
+          # A mismatch causes the orchestrator and workers to run different code versions.
+          # Update both values together when upgrading the CSI driver.
+          image: quay.io/dell/container-storage-modules/csi-vxflexos:v2.19.0
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            privileged: false
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+            runAsNonRoot: true
+          env:
+            - name: X_CSI_MODE
+              value: "preflight-orchestrator"
+            - name: X_CSI_DRIVER_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            # IMPORTANT: must match the image: field above — see comment there.
+            - name: CSI_DRIVER_IMAGE
+              value: "quay.io/dell/container-storage-modules/csi-vxflexos:v2.19.0"
+            - name: CSI_SERVICE_ACCOUNT
+              value: "vxflexos-preflight"
+            # CSI_PREFLIGHT_BATCH_SIZE controls how many per-node Jobs are
+            # created concurrently. 0 (or omit) means all nodes at once.
+            # Set to a positive integer to validate in rolling batches,
+            # e.g. "5" to validate 5 nodes at a time (ER FR-2.7 / FR-PREFLIGHT-9).
+            - name: CSI_PREFLIGHT_BATCH_SIZE
+              value: "0"

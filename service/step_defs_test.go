@@ -3586,7 +3586,7 @@ func (f *feature) iCallUnmountPrivMount() error {
 	}
 	/*
 		//  needs a mounted ok device to unmount
-		_ = handlePrivFSMount(context.TODO(), accessMode, sysDevice, []string{}, "ext4", "/tmp/target", "", "/tmp/target", "test-volume-id")
+		_ = handlePrivFSMount(context.TODO(), accessMode, sysDevice, []string{}, "ext4", "/tmp/target", "", "", "/tmp/target", "test-volume-id")
 
 		target := "/tmp/foo"
 		flags := make([]string, 0)
@@ -3627,7 +3627,7 @@ func (f *feature) iCallHandlePrivFSMount() error {
 		RealDev:  device,
 	}
 	fmt.Printf("debug input param sysDevice %#v\n", sysDevice)
-	err := handlePrivFSMount(context.TODO(), accessMode, sysDevice, []string{}, "ext4", "/tmp/target", "", "test-pv", "test-volume-id")
+	err := handlePrivFSMount(context.TODO(), accessMode, sysDevice, []string{}, "ext4", "/tmp/target", "", "", "test-pv", "test-volume-id")
 	msg := "mount induced error"
 	if err != nil {
 		fmt.Printf("expected handlePrivFSMount error msg = %s\n", err.Error())
@@ -3638,7 +3638,7 @@ func (f *feature) iCallHandlePrivFSMount() error {
 	accessMode.Mode = csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER
 	gofsutil.GOFSMock.InduceMountError = false
 	gofsutil.GOFSMock.InduceBindMountError = true
-	err = handlePrivFSMount(context.TODO(), accessMode, sysDevice, []string{}, "ext4", "/tmp/target", "rw", "test-pv", "test-volume-id")
+	err = handlePrivFSMount(context.TODO(), accessMode, sysDevice, []string{}, "ext4", "/tmp/target", "rw", "", "test-pv", "test-volume-id")
 	msg = "bindMount induced error"
 	if err != nil {
 		fmt.Printf("expected handlePrivFSMount error msg= %s\n", err.Error())
@@ -3650,7 +3650,7 @@ func (f *feature) iCallHandlePrivFSMount() error {
 	accessMode.Mode = csi.VolumeCapability_AccessMode_MULTI_NODE_MULTI_WRITER
 	gofsutil.GOFSMock.InduceMountError = false
 	gofsutil.GOFSMock.InduceBindMountError = false
-	err = handlePrivFSMount(context.TODO(), accessMode, sysDevice, []string{}, "ext4", "/tmp/target", "", "test-pv", "test-volume-id")
+	err = handlePrivFSMount(context.TODO(), accessMode, sysDevice, []string{}, "ext4", "/tmp/target", "", "", "test-pv", "test-volume-id")
 	msg = "Invalid access mode"
 	if err != nil {
 		fmt.Printf("expected handlePrivFSMount error msg= %s\n", err.Error())

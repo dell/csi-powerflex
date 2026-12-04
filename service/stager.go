@@ -185,7 +185,11 @@ func (n *NVMeStager) Stage(ctx context.Context, req *csi.NodeStageVolumeRequest,
 		fs := mount.GetFsType()
 		mntFlags := mount.GetMountFlags()
 		fsFormatOption := req.GetVolumeContext()[KeyMkfsFormatOption]
-		pvName := req.GetVolumeContext()["Name"]
+		xfsFormatVersion := req.GetVolumeContext()[KeyXFSFormatVersion]
+		pvName := req.GetVolumeContext()[CSIPersistentVolumeName]
+		if pvName == "" {
+			pvName = req.GetVolumeContext()["Name"]
+		}
 		if fs == "xfs" {
 			mntFlags = append(mntFlags, "nouuid")
 		}
@@ -193,7 +197,10 @@ func (n *NVMeStager) Stage(ctx context.Context, req *csi.NodeStageVolumeRequest,
 
 		id := req.GetVolumeId()
 		csmlog.WithContext(ctx).Infof("[NodeStage] VolumeID: %s", id)
-		if err := handlePrivFSMount(ctx, accMode, sysDevice, mntFlags, fs, stagingPath, fsFormatOption, pvName, id); err != nil {
+		if err := handlePrivFSMount(ctx, accMode, sysDevice, mntFlags, fs, stagingPath, fsFormatOption, xfsFormatVersion, pvName, id); err != nil {
+			if st, ok := status.FromError(err); ok {
+				return nil, status.Errorf(st.Code(), "failed to mount disk %s to staging path: %s", devicePath, st.Message())
+			}
 			return nil, status.Errorf(codes.Internal, "failed to mount disk %s to staging path: %s", devicePath, err.Error())
 		}
 	}

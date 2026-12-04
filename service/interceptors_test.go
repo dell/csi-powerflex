@@ -155,6 +155,60 @@ func TestShouldSkipOperation(t *testing.T) {
 	assert.True(t, shouldSkipOperation("ListVolumes"))
 }
 
+// TestNewOperationInterceptor_EmptyIDs verifies that empty systemID and driverID
+// fall back to "unknown" and still record metrics without panicking.
+func TestNewOperationInterceptor_EmptyIDs(t *testing.T) {
+	reg := prometheus.NewRegistry()
+	// Both systemID and driverID are empty — exercises the "" → "unknown" branches.
+	interceptor := NewOperationInterceptor(reg, "", "")
+
+	info := &grpc.UnaryServerInfo{FullMethod: "/csi.v1.Controller/CreateVolume"}
+	handler := func(context.Context, interface{}) (interface{}, error) {
+		return nil, nil
+	}
+	_, err := interceptor(context.Background(), nil, info, handler)
+	require.NoError(t, err)
+
+	mfs, err := reg.Gather()
+	require.NoError(t, err)
+	legacyTotal := metricFamilyByName(mfs, csmnamed.MetricCSIOperationTotal)
+	require.NotNil(t, legacyTotal)
+	_, ok := counterValue(legacyTotal, map[string]string{
+		csmnamed.LabelSystemID:  "unknown",
+		csmnamed.LabelOperation: "CreateVolume",
+		csmnamed.LabelStatus:    csmnamed.LabelStatusSuccess,
+	})
+	assert.True(t, ok, "metrics must be emitted with 'unknown' system_id when empty string is passed")
+}
+
+// TestNewOperationInterceptor_ContextCancelled verifies that a context-cancelled
+// error is NOT counted as a failure (exercises line 118 of interceptors.go).
+func TestNewOperationInterceptor_ContextCancelled(t *testing.T) {
+	reg := prometheus.NewRegistry()
+	interceptor := NewOperationInterceptor(reg, "sys-1", "csi-vxflexos.dellemc.com")
+
+	info := &grpc.UnaryServerInfo{FullMethod: "/csi.v1.Controller/CreateVolume"}
+	handler := func(context.Context, interface{}) (interface{}, error) {
+		return nil, context.Canceled
+	}
+	_, err := interceptor(context.Background(), nil, info, handler)
+	require.Error(t, err)
+
+	mfs, err := reg.Gather()
+	require.NoError(t, err)
+
+	// The failure counter must NOT contain CreateVolume — context-cancelled is skipped.
+	failureTotal := metricFamilyByName(mfs, csmnamed.MetricCSIOperationTotal)
+	if failureTotal != nil {
+		_, found := counterValue(failureTotal, map[string]string{
+			csmnamed.LabelSystemID:  "sys-1",
+			csmnamed.LabelOperation: "CreateVolume",
+			csmnamed.LabelStatus:    csmnamed.LabelStatusFailure,
+		})
+		assert.False(t, found, "context-cancelled errors must not be recorded as failures")
+	}
+}
+
 func metricFamilyByName(mfs []*dto.MetricFamily, name string) *dto.MetricFamily {
 	for _, mf := range mfs {
 		if mf.GetName() == name {

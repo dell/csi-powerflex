@@ -23,6 +23,55 @@ import (
 	"google.golang.org/grpc/status"
 )
 
+// --- pvNameFromVolumeContext ---
+
+// TestPVNameFromVolumeContext_NameKey verifies that the "Name" VolumeContext
+// key (set by this driver's CreateVolume) is returned directly.
+func TestPVNameFromVolumeContext_NameKey(t *testing.T) {
+	vc := map[string]string{"Name": "csivol-22f91737c1"}
+	got := pvNameFromVolumeContext(vc, "")
+	assert.Equal(t, "csivol-22f91737c1", got)
+}
+
+// TestPVNameFromVolumeContext_TargetPathFallback verifies that when "Name" is
+// absent the PV name is parsed from the standard kubelet TargetPath.
+func TestPVNameFromVolumeContext_TargetPathFallback(t *testing.T) {
+	tp := "/var/lib/kubelet/pods/cf6c310c-a15f-4afd-b9aa-9eb1d3116b37/volumes/kubernetes.io~csi/csivol-22f91737c1/mount"
+	got := pvNameFromVolumeContext(map[string]string{}, tp)
+	assert.Equal(t, "csivol-22f91737c1", got)
+}
+
+// TestPVNameFromVolumeContext_TargetPathTakesPriority verifies that the actual
+// kubelet TargetPath wins over the potentially truncated VolumeContext Name.
+func TestPVNameFromVolumeContext_TargetPathTakesPriority(t *testing.T) {
+	vc := map[string]string{"Name": "csivol-from-name"}
+	tp := "/var/lib/kubelet/pods/uid/volumes/kubernetes.io~csi/csivol-from-path/mount"
+	got := pvNameFromVolumeContext(vc, tp)
+	assert.Equal(t, "csivol-from-path", got)
+}
+
+// TestPVNameFromVolumeContext_Empty verifies that an empty map and empty path
+// returns "".
+func TestPVNameFromVolumeContext_Empty(t *testing.T) {
+	got := pvNameFromVolumeContext(map[string]string{}, "")
+	assert.Equal(t, "", got)
+}
+
+// TestPVNameFromVolumeContext_MalformedTargetPath verifies that a TargetPath
+// missing the "kubernetes.io~csi" segment returns "".
+func TestPVNameFromVolumeContext_MalformedTargetPath(t *testing.T) {
+	got := pvNameFromVolumeContext(map[string]string{}, "/some/random/path/without/the/csi/marker")
+	assert.Equal(t, "", got)
+}
+
+// TestPVNameFromVolumeContext_TargetPathLastSegment verifies that
+// "kubernetes.io~csi" at the very last segment (no PV name after it) returns "".
+func TestPVNameFromVolumeContext_TargetPathLastSegment(t *testing.T) {
+	tp := "/var/lib/kubelet/pods/uid/volumes/kubernetes.io~csi"
+	got := pvNameFromVolumeContext(map[string]string{}, tp)
+	assert.Equal(t, "", got)
+}
+
 // TestBuildSDCName covers all branches of the buildSDCName helper.
 func TestBuildSDCName(t *testing.T) {
 	tests := []struct {

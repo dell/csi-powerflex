@@ -80,6 +80,10 @@ const (
 	// EnvNodeChrootPath is the name of the environment variable which store path to chroot where to execute NVMe commands
 	EnvNodeChrootPath = "X_CSI_POWERFLEX_NODE_CHROOT_PATH"
 
+	// EnvNVMeCLIPath is the name of the environment variable which stores an optional absolute
+	// nvme-cli binary path checked before the default locations
+	EnvNVMeCLIPath = "X_CSI_NVME_CLI_PATH"
+
 	// EnvPodmonEnabled indicates that podmon is enabled
 	EnvPodmonEnabled = "X_CSI_PODMON_ENABLED"
 

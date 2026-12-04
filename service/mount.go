@@ -485,6 +485,8 @@ func publishVolume(
 		if !alreadyMounted {
 			fs := mntVol.GetFsType()
 			mntFlags := mntVol.GetMountFlags()
+			// Add nouuid for XFS to prevent UUID conflicts when mounting
+			// cloned volumes or snapshots with identical filesystem UUIDs
 			if fs == "xfs" {
 				mntFlags = append(mntFlags, "nouuid")
 			}
@@ -492,11 +494,12 @@ func publishVolume(
 				mntFlags = append(mntFlags, "ro")
 			}
 			fsFormatOption := req.GetVolumeContext()[KeyMkfsFormatOption]
+			xfsFormatVersion := req.GetVolumeContext()[KeyXFSFormatVersion]
 			pvName := parsePVNameFromTargetPath(target)
 			csmlog.Infof("[NodePublish] PV Name: %s", pvName)
 
 			if err := handlePrivFSMount(
-				ctx, accMode, sysDevice, mntFlags, fs, privTgt, fsFormatOption, pvName, id); err != nil {
+				ctx, accMode, sysDevice, mntFlags, fs, privTgt, fsFormatOption, xfsFormatVersion, pvName, id); err != nil {
 				// K8S may have removed the desired mount point. Clean up the private target.
 				PrivtgtErr := cleanupPrivateTarget(sysDevice, reqID, privTgt)
 				if PrivtgtErr != nil {
@@ -584,6 +587,8 @@ func publishVolume(
 
 	var mntFlags []string
 	mntFlags = mntVol.GetMountFlags()
+	// Add nouuid for XFS to prevent UUID conflicts when mounting
+	// cloned volumes or snapshots with identical filesystem UUIDs
 	if mntVol.FsType == "xfs" {
 		mntFlags = append(mntFlags, "nouuid")
 	}
@@ -678,6 +683,8 @@ func publishNVMEVolume(req *csi.NodePublishVolumeRequest, reqID, devicePath stri
 
 		mntFlags := mntVol.GetMountFlags()
 		targetFS := mntVol.FsType
+		// Add nouuid for XFS to prevent UUID conflicts when mounting
+		// cloned volumes or snapshots with identical filesystem UUIDs
 		if targetFS == "xfs" {
 			mntFlags = append(mntFlags, "nouuid")
 		}
@@ -872,11 +879,24 @@ func handlePrivFSMount(
 	sysDevice *Device,
 	mntFlags []string,
 	fs, privTgt, fsFormatOption string,
+	xfsFormatVersion string,
 	pvName string,
 	volumeID string,
 ) error {
 	// Invoke the formats with a No Discard option to reduce formatting time
 	formatCtx := context.WithValue(ctx, gofsutil.ContextKey(gofsutil.NoDiscard), gofsutil.NoDiscard)
+
+	currentFS, err := gofsutil.GetDiskFormat(formatCtx, sysDevice.FullPath)
+	if err != nil {
+		return status.Errorf(codes.Internal,
+			"error determining device filesystem: %s",
+			err.Error())
+	}
+	csmlog.Infof("[handlePrivFSMount] Current filesystem: %s, Required filesystem: %s", currentFS, fs)
+
+	if err := validateExistingXFS(ctx, sysDevice.FullPath, currentFS, pvName, volumeID); err != nil {
+		return err
+	}
 
 	// If read-only access mode, we don't allow formatting
 	switch accMode.GetMode() {
@@ -891,25 +911,27 @@ func handlePrivFSMount(
 	case csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER,
 		csi.VolumeCapability_AccessMode_SINGLE_NODE_SINGLE_WRITER,
 		csi.VolumeCapability_AccessMode_SINGLE_NODE_MULTI_WRITER:
-		if fsFormatOption != "" {
-			mntFlags = append(mntFlags, "fsFormatOption:"+fsFormatOption)
-		}
-
-		currentFS, err := gofsutil.GetDiskFormat(formatCtx, sysDevice.FullPath)
-		if err != nil {
-			return status.Errorf(codes.Internal,
-				"error determining device filesystem: %s",
-				err.Error())
-		}
-		csmlog.Infof("[handlePrivFSMount] Current filesystem: %s, Required filesystem: %s", currentFS, fs)
+		mntFlags = buildXFSMountOptions(mntFlags, fsFormatOption, xfsFormatVersion)
 
 		if currentFS == "" {
 			// Format only when no filesystem exists on the device.
 			csmlog.Info("Formatting since no filesystem exists on the device")
-			if err := gofsutil.Format(formatCtx, sysDevice.FullPath, privTgt, fs, mntFlags...); err != nil {
-				return status.Errorf(codes.Internal,
-					"error formatting device: %s",
-					err.Error())
+			result, err := gofsutil.FormatWithResult(formatCtx, sysDevice.FullPath, privTgt, fs, mntFlags...)
+			if err != nil {
+				return mapAndEmitXFSFormatError(ctx, pvName, volumeID, err)
+			}
+			if result != nil && result.Warning != nil {
+				emitXFSWarningEvent(
+					ctx,
+					pvName,
+					volumeID,
+					"XFSv4Deprecated",
+					fmt.Sprintf(
+						"XFS V4 deprecation: volume %s was created in V4 format (%s:v4); V4 is deprecated; remove the setting to use V5",
+						volumeID,
+						KeyXFSFormatVersion,
+					),
+				)
 			}
 		}
 

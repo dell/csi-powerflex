@@ -1,6 +1,6 @@
 #!/bin/bash
 #
-#Copyright © 2020-2022 Dell Inc. or its subsidiaries. All Rights Reserved.
+#Copyright © 2020-2026 Dell Inc. or its subsidiaries. All Rights Reserved.
  
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -15,7 +15,7 @@
 # verify-csi-vxflexos method
 function verify-csi-vxflexos() {
   verify_k8s_versions "1.35" "1.37"
-  verify_openshift_versions "4.19" "4.22"
+  verify_openshift_versions "4.18" "5.0"
   verify_namespace "${NS}"
   verify_helm_values_version "${DRIVER_VERSION}"
   verify_required_secrets "${RELEASE}-config"
